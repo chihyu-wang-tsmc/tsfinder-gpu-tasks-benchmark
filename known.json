@@ -1,0 +1,17 @@
+{"ts": {"symbols": ["Si", "H", "H", "H", "H", "Cl", "H", "O"], "x": [[-0.17056, 0.32945, 0.38509], [-1.31151, 1.28235, 0.57139], [-0.02385, 0.27266, -1.07129], [0.79829, 2.46466, 1.1268], [1.80526, 1.11777, 1.16832], [2.15551, -0.59927, 0.40476], [-0.54663, -0.84621, 1.16723], [0.88327, 1.52128, 1.32052]]}, "reactants": [{"symbols": ["Si", "H", "H", "Cl", "H"], "x": [[-0.13342, -0.00438, -0.00351], [-0.63269, 1.33787, -0.33978], [-0.53859, -0.97792, -1.0292], [1.92341, 0.06312, 0.05053], [-0.61871, -0.41869, 1.32195]]}, {"symbols": ["H", "H", "O"], "x": [[0.75925, -0.20831, 0.0], [-0.76597, -0.18206, -0.0], [0.00672, 0.39037, -0.0]]}], "barrier": {"esen": 18.787, "uma": 18.346, "files": 21.934, "project": 18.229},
+ "code": {
+  "tsfind/drive.py": "7a68db1c55bc",
+  "tsfind/endpoints.py": "9df66c4cf408",
+  "tsfind/ensemble.py": "7034763d0828",
+  "tsfind/geometry.py": "67f1e988b645",
+  "tsfind/reactions.py": "93919f3d26a8",
+  "tsfind/run.py": "97078a2b0d12",
+  "tsfind/surfaces.py": "5eb18322a54d",
+  "atomistic_foundation/saddle/dft_pes.py": "2ce8104a397a",
+  "atomistic_foundation/saddle/minimize.py": "bed71befcf0b",
+  "atomistic_foundation/saddle/refine.py": "fc5496e6e1fe",
+  "atomistic_foundation/saddle/verify.py": "05bf538507a3",
+  "ts_finder/method/backends_gpu.py": "18ed51e1f777",
+  "ts_finder/method/config.py": "05119ef22561",
+  "ts_finder/method/scf.py": "2df4ec2d5f0f"
+ }}
