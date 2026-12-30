@@ -17,6 +17,7 @@ RENEW = 10                                      # steps on one exact Hessian
 PUSHES, PUSH = 3, 0.25                          # rounds; A
 EXPECTED = 0.003                                # Ha/A that the forces may be off after a step of full length
 SIDE_STEP = 0.30                                # A to either side of a pass, as in tsfind
+ACROSS = 1.10                                   # times the summed radii, for two atoms on the same third one
 SAME_PASS = 0.08                                # A; copies of one pass were up to 0.05 apart, two passes at least 0.18
 
 
@@ -37,7 +38,13 @@ class Reaction(Molecule):
         self.name, self.smiles = q["name"], q["smiles"]
         self.bonds = {end: set(map(frozenset, pairs)) for end, pairs in q["bonds"].items()}
         super().__init__(q["symbols"], self.bonds["reactant"] | self.bonds["product"], q["breaking"], q["forming"])
-        self.labels = [self.label(pair) for pair in q["changing"]]
+        self.labels, stay = [self.label(pair) for pair in q["changing"]], self.bonds["reactant"] & self.bonds["product"]
+        self.across = {a ^ b for a in stay for b in stay if len(a & b) == 1} - self.bonds["reactant"] - self.bonds["product"]
+
+    def bonded(self, x):
+        """The bonds in x. Two atoms on the same third one have to be closer than others to count, because a ring of four
+        atoms holds them almost as near to each other as a bond would."""
+        return bonded(self.symbols, x) - (self.across - bonded(self.symbols, x, ACROSS))
 
     def label(self, pair):
         return "-".join(f"{self.symbols[i - 1]}{i}" for i in sorted(pair))
@@ -236,7 +243,7 @@ def landing(rx, x):
     molecules are the right ones but equivalent atoms have changed places; "leaning" when some, but not all, of the
     bonds of the other end are there on top of its own. less and more: the bonds that differ from the closer end.
     """
-    have = bonded(rx.symbols, x)
+    have = rx.bonded(x)
     differ = {end: (sorted(map(rx.label, bonds - have)), sorted(map(rx.label, have - bonds))) for end, bonds in rx.bonds.items()}
     near = min(differ, key=lambda end: len(differ[end][0]) + len(differ[end][1]))
 

@@ -3,51 +3,92 @@
 1. check_pass：已知的過渡態是不是真的接到反應式寫的反應物和產物。
 2. search：只看反應式，用 tsfinder 從頭找過渡態。找的時候完全不看已知的答案。
 """
+import hashlib
 import time
 from functools import lru_cache
+from itertools import combinations
 
 import numpy as np
 
-from saddle import EV, KCAL, SAME_PASS, Reaction, apart, landing, largest_force, lengths, moved, refine, said, slide, verdict
+from reading import bonded
+from saddle import (EV, KCAL, SAME_PASS, Molecule, Reaction, apart, landing, largest_force, lengths, moved, refine, said,
+                    slide, stretch, verdict)
 
 NAMES = {"esen": "eSEN", "uma": "UMA"}
 NEAR = 0.30                                     # A; a pass further from the given structure is another one
 SAME_START = 0.03                               # A; two guesses this close need not both be relaxed
-TRIES = 24                                      # arrangements of the two molecules that search() starts from
-# How long the bonds are held in a guess, times the summed covalent radii: (breaking, forming), for a reaction that is
-# half way, early or late.
-PATTERNS = ((1.17, 1.17), (1.10, 1.32), (1.32, 1.10))
-SPRING, HELD_FMAX, HELD_STEPS = 1.0, 0.02, 200  # Ha/A^2; Ha/A; steps
+TRIES, MOST, BEST = 20, 4, 8                    # drawings for each pattern below, up to MOST times as many for molecules
+                                                # that can turn, and how many of them search() keeps
+# How long the bonds that change are held in a guess, times the summed covalent radii: (breaking, breaking with H,
+# forming, forming with H). The certified transition states of this project are of the second and third kind, where the
+# hydrogen moves before or after the heavy atoms have changed partners.
+PATTERNS = ((1.17, 1.17, 1.17, 1.17), (1.05, 1.35, 1.18, 1.17), (1.22, 1.10, 1.00, 1.45))
+SHARPEST, CLASH = 65, 0.85                      # degrees between two bonds of an atom that reacts; A between two atoms
+SPRING = 1.0                                    # Ha/A^2, on the bonds that are held
+ROUGH, CLOSE = (0.02, 100), (0.004, 150)        # force in Ha/A and steps: for every drawing, then for the lowest ones
 BAND, MOST_DFT = 0.08, 3                        # eV above the best and number of passes for DFT, as in tsfind.certify
+TOO_HIGH = 0.80                                 # eV above the best pass; relaxing completely gained at most 0.66 so far
 
 
 # --- the models -----------------------------------------------------------------------------------
 
 @lru_cache(None)
-def load_once():
-    """Let every surface that tsfind makes share one copy of the model instead of reading it again."""
+def prepare():
+    """Let every surface that tsfind makes share one copy of the model instead of reading it again, and let tsfinder's
+    own curvatures ask for all their gradients at once; it has a place for that."""
+    from atomistic_foundation.saddle import refine, verify
     from fairchem.core import pretrained_mlip
 
-    pretrained_mlip.get_predict_unit = lru_cache(None)(pretrained_mlip.get_predict_unit)
+    pretrained_mlip.get_predict_unit, plain = lru_cache(None)(pretrained_mlip.get_predict_unit), verify._fd_hessian
+
+    def together(pes, x, h, *, gradient_map=None):
+        return plain(pes, x, h, gradient_map=gradient_map or getattr(pes, "gradients", None))
+
+    verify._fd_hessian = refine._fd_hessian = together
 
 
 class Model:
     """One of tsfind's learned surfaces for one molecule. It remembers the last structure it was asked about."""
 
-    calls = 0                                   # of all of them together
+    calls, runs, group = 0, 0, 32               # structures, times the model ran, and how many structures it takes at once
 
     def __init__(self, key, symbols, device):
         from tsfind.surfaces import make_surface
 
-        load_once()
+        prepare()
+        self.symbols = list(symbols)
         self.raw, self.at, self.curved_at = make_surface(key, symbols, device=device), None, None
 
     def both(self, x):
         """(energy in Ha, gradient in Ha/A)"""
         if self.at is None or not np.array_equal(self.at, x):
             self.value = float(self.raw.energy(x)), np.asarray(self.raw.gradient(x), float).reshape(-1)
-            self.at, Model.calls = np.array(x, float), Model.calls + 1
+            self.at, Model.calls, Model.runs = np.array(x, float), Model.calls + 1, Model.runs + 1
         return self.value
+
+    def many(self, xs):
+        """both() of several structures. The model takes a whole group of them at once: on a graphics card that is hardly
+        slower than a single one."""
+        from ase import Atoms
+        from fairchem.core.datasets.atomic_data import atomicdata_list_to_batch
+
+        size = Model.group                      # it can shrink on the way
+        if len(xs) > size:
+            return [y for k in range(0, len(xs), size) for y in self.many(xs[k:k + size])]
+        if len(xs) < 2:
+            return [self.both(x) for x in xs]
+        try:
+            calc = self.raw.calc
+            q = calc.predictor.predict(atomicdata_list_to_batch([calc.a2g(Atoms(
+                self.symbols, np.reshape(x, (-1, 3)), info=dict(charge=0, spin=1))) for x in xs]))
+            e, f = (q[key].detach().cpu().numpy().astype(float) for key in ("energy", "forces"))
+        except Exception:                       # most likely not enough memory: smaller groups from now on
+            e = None
+        if e is None:                           # only here, where what the failed attempt held has been let go
+            Model.group = len(xs) // 2
+            return self.many(xs)
+        Model.calls, Model.runs = Model.calls + len(xs), Model.runs + 1
+        return list(zip((e.reshape(-1) / EV).tolist(), -f.reshape(len(xs), -1) / EV))
 
     def energy(self, x):
         return self.both(x)[0]
@@ -55,23 +96,21 @@ class Model:
     def gradient(self, x):
         return self.both(x)[1].copy()
 
+    def gradients(self, xs):
+        return [g for _, g in self.many(xs)]
+
     def hessian(self, x, h=0.01):
         """The curvature in Ha/A^2, from the gradients at 0.01 A to either side along every coordinate."""
         if self.curved_at is None or not np.array_equal(self.curved_at, x):
-            rows = []
-            for i in range(len(x)):
-                step = np.zeros(len(x))
-                step[i] = h
-                rows.append((self.both(x + step)[1] - self.both(x - step)[1]) / (2 * h))
-            self.curved, self.curved_at = (np.array(rows) + np.array(rows).T) / 2, np.array(x, float)
+            steps = h * np.eye(len(x))
+            ahead, behind = np.split(np.array(self.gradients([*(x + steps), *(x - steps)])), 2)
+            rows = (ahead - behind) / (2 * h)
+            self.curved, self.curved_at = (rows + rows.T) / 2, np.array(x, float)
         return self.curved
 
 
 def separated(case, key, device, note=None):
     """Energy in Ha of the reactant molecules of the files, each alone; relaxed on this model if there is a `note`."""
-    from reading import bonded
-    from saddle import Molecule
-
     total = 0.0
     for part in case["reactants"]:
         pes, x = Model(key, part["symbols"], device), np.ravel(part["x"])
@@ -86,7 +125,7 @@ def separated(case, key, device, note=None):
 
 def check_pass(case, key, device, note):
     """Follow the known transition state down on both sides, in two ways that do not depend on each other."""
-    rx, ts, began, calls = Reaction(case["rx"]), case["ts"], time.time(), Model.calls
+    rx, ts, began, calls, runs = Reaction(case["rx"]), case["ts"], time.time(), Model.calls, Model.runs
     pes, x, mode = Model(key, rx.symbols, device), np.ravel(ts["x"]), np.ravel(ts["mode"])
     e, g = pes.both(x)
     q, zero = dict(name=case["name"], model=key, force=largest_force(g)), separated(case, key, device)
@@ -101,53 +140,147 @@ def check_pass(case, key, device, note):
     both = [verdict(sides) for sides in (q["given"], own["sides"]) if sides]
     clear = set(both) - {"open"}
     q["verdict"] = clear.pop() if len(clear) == 1 else "mixed" if clear else "open"
-    q.update(calls=Model.calls - calls, seconds=round(time.time() - began), finished=True)
+    q.update(calls=Model.calls - calls, runs=Model.runs - runs, seconds=round(time.time() - began), finished=True)
     return q
 
 
 # --- 2. from the SMILES alone -----------------------------------------------------------------------------
 
-def guesses(rx, pes, note, tries=TRIES):
-    """Structures near a pass, made from the SMILES: the two molecules put together in many ways.
+def skeleton(rx):
+    """The transition state as a molecule of RDKit, with the bonds of both ends, and which atom of it has which number."""
+    from rdkit import Chem
 
-    The bonds that change are pulled to lengths between made and broken while everything else relaxes on the model.
+    how = Chem.SmilesParserParams()
+    how.removeHs = False
+    m = Chem.RWMol(Chem.MolFromSmiles(rx.smiles.split(">>")[0], how))
+    at = {a.GetAtomMapNum(): a.GetIdx() for a in m.GetAtoms()}
+    for i, j in rx.breaking:
+        m.GetBondBetweenAtoms(at[i], at[j]).SetBondType(Chem.BondType.SINGLE)
+    for i, j in rx.forming:
+        m.AddBond(at[i], at[j], Chem.BondType.SINGLE)
+    for i in {i for pair in rx.breaking + rx.forming for i in pair}:
+        m.GetAtomWithIdx(at[i]).SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
+    m = m.GetMol()
+    m.UpdatePropertyCache(strict=False)
+    Chem.SanitizeMol(m, Chem.SANITIZE_SYMMRINGS | Chem.SANITIZE_SETCONJUGATION | Chem.SANITIZE_SETHYBRIDIZATION)
+    return m, at
+
+
+def turning(m):
+    """How many bonds can turn: outside rings, and with another heavy atom at both ends."""
+    def branches(atom):
+        return sum(a.GetAtomicNum() > 1 for a in atom.GetNeighbors()) > 1
+
+    return sum(not b.IsInRing() and branches(b.GetBeginAtom()) and branches(b.GetEndAtom()) for b in m.GetBonds())
+
+
+def draw(m, at, goal, seed):
+    """The whole transition state drawn at random by RDKit from the distances its atoms may have, or None.
+
+    The bonds that change get the lengths in `goal`. The angles at the atoms that react are left open, so any neighbour
+    of a silicon with five of them can end up opposite to what comes in or to what leaves.
+    """
+    from rdkit import DistanceGeometry
+    from rdkit.Chem import rdDistGeom
+
+    B, angles = rdDistGeom.GetMoleculeBoundsMatrix(m, doTriangleSmoothing=False), {}
+
+    def bound(i, j, low, high):                 # above the diagonal the longest distance, below it the shortest
+        B[min(i, j), max(i, j)], B[max(i, j), min(i, j)] = high, low
+
+    for (i, j), length in goal.items():
+        bound(at[i], at[j], length - 0.03, length + 0.03)
+    for c in sorted({at[i] for pair in goal for i in pair}):
+        near = [(a.GetIdx(), (B[c, a.GetIdx()] + B[a.GetIdx(), c]) / 2) for a in m.GetAtomWithIdx(c).GetNeighbors()]
+        for (i, u), (j, v) in combinations(sorted(near), 2):
+            if m.GetBondBetweenAtoms(i, j) is None:
+                low, high = angles.get((i, j), (0, np.inf))                 # two atoms can share two neighbours
+                shortest = np.sqrt(u * u + v * v - 2 * u * v * np.cos(np.radians(SHARPEST)))
+                angles[i, j] = max(low, shortest), min(high, u + v)
+    for (i, j), (low, high) in angles.items():
+        bound(i, j, min(low, high - 0.1), high)
+    DistanceGeometry.DoTriangleSmoothing(B)
+    p = rdDistGeom.EmbedParameters()
+    p.SetBoundsMat(B)
+    p.randomSeed, p.useRandomCoords, p.maxIterations, p.ignoreSmoothingFailures = seed, True, 50, True
+    p.embedFragmentsSeparately = False          # else RDKit objects to a silicon with five bonds
+    if rdDistGeom.EmbedMolecule(m, p) < 0:
+        return None
+    return m.GetConformer().GetPositions()[[at[i] for i in sorted(at)]].reshape(-1)
+
+
+def relax_all(pes, starts, goal, fmax, steps):
+    """tsfinder's fire_minimize, step for step, but for many structures at once and with the bonds in `goal` held there
+    by springs. (energy, structure) of each, the lowest first."""
+    pairs, want = np.array(list(goal)) - 1, np.array(list(goal.values()))
+    every = [dict(x=np.array(x, float), v=np.zeros(len(x)), dt=0.1, a=0.1, good=0, left=True) for x in starts]
+    for _ in range(steps):
+        now = [q for q in every if q["left"]]
+        for q, g in zip(now, pes.gradients([q["x"] for q in now])):
+            d, B = stretch(q["x"], pairs)
+            F = -g - SPRING * (d - want) @ B
+            q["left"] = largest_force(F) >= fmax                    # also no longer if the forces are not numbers
+            if not q["left"]:
+                continue
+            if F @ q["v"] > 0:
+                q["good"] += 1
+                q["v"] = (1 - q["a"]) * q["v"] + q["a"] * np.linalg.norm(q["v"]) * F / (np.linalg.norm(F) + 1e-12)
+                if q["good"] > 5:
+                    q["dt"], q["a"] = min(q["dt"] * 1.1, 0.3), q["a"] * 0.99
+            else:
+                q.update(v=np.zeros(len(F)), good=0, dt=q["dt"] * 0.5, a=0.1)
+            q["v"] = q["v"] + q["dt"] * F
+            q["x"] = q["x"] + q["dt"] * q["v"]
+    xs = [q["x"] for q in every]
+    return sorted(((e, x) for (e, _), x in zip(pes.many(xs), xs) if np.isfinite(e)), key=lambda f: f[0])
+
+
+def guesses(rx, strict, pes, note):
+    """Structures near a pass, made from the SMILES alone: drawn at random, then relaxed on the model with the bonds that
+    change held at the lengths of a pattern. The lowest ones of every pattern.
+
     tsfinder itself takes its guesses from RitS or from the restrained drive; this stands in for RitS.
     """
-    from atomistic_foundation.saddle.minimize import fire_minimize
-    from tsfind.drive import Restrained
-    from tsfind.endpoints import embed_fragment, place_fragments
+    from rdkit import rdBase
 
-    left, right = (side.split(".") for side in rx.smiles.split(">>"))
-    parts, meet, part_of = (left, rx.forming, rx.breaking) if len(left) == 2 else (right, rx.breaking, rx.forming)
-    if len(parts) != 2:
-        note("  兩端都不是兩個分子，不能這樣湊")
-        return []
-    found = []
-    for k in range(tries):
-        early = PATTERNS[k % len(PATTERNS)]
-        goal = {**dict.fromkeys(rx.breaking, early[0]), **dict.fromkeys(rx.forming, early[1])}
-        goal = {pair: factor * rx.bond_scale(pair) for pair, factor in goal.items()}
-        try:
-            a, b = (dict(maps=maps, syms=syms, pos=dict(zip(maps, x)))
-                    for maps, syms, x in (embed_fragment(smiles, seed=101 * k + 7) for smiles in parts))
-            touch = [(i, j) if i in a["maps"] else (j, i) for i, j in meet]
-            touch = [(i, j) for i, j in touch if i in a["maps"] and j in b["maps"]]
-            d0 = np.array([goal[tuple(sorted(pair))] for pair in touch]) + 0.2
-            pos, _, _ = place_fragments(a, b, touch, d0=d0, n_start=3, seed=k)
-            place = {**a["pos"], **dict(zip(b["maps"], pos))}
-            x = np.concatenate([place[i] for i in sorted(place)])
-            x = fire_minimize(Restrained(pes, list(goal), list(goal.values()), SPRING), x, fmax_tol=HELD_FMAX,
-                              max_iter=HELD_STEPS).x
-        except Exception as exc:                # one arrangement that does not work out is no reason to stop
-            note(f"  第 {k + 1} 種擺法做不出來（{type(exc).__name__}）")
-            continue
-        same = next((i for i, (_, y) in enumerate(found) if apart(rx.symbols, x, y) < SAME_PASS), None)
-        note(f"  第 {k + 1} 種擺法" + ("" if same is None else "，和前面的一樣"))
-        if same is None:
-            found.append((pes.energy(x), x))
-        elif pes.energy(x) < found[same][0]:
-            found[same] = pes.energy(x), x
-    return [x for _, x in sorted(found, key=lambda f: f[0])]
+    quiet = rdBase.BlockLogs()                  # works as long as it exists
+    m, at = skeleton(rx)
+    tries, react = TRIES * min(1 + turning(m), MOST), {i for pair in rx.breaking + rx.forming for i in pair}
+
+    def others(pairs):                          # the bonds that are no part of the reaction
+        return {pair for pair in pairs if not pair <= react}
+
+    def crowded(x, goal):
+        p = x.reshape(-1, 3)
+        d = np.linalg.norm(p[:, None] - p[None], axis=-1) + np.diag([np.inf] * len(p))
+        for i, j in goal:
+            d[i - 1, j - 1] = d[j - 1, i - 1] = np.inf
+        return d.min() < CLASH
+
+    def relaxed(starts, goal, fmax, steps):
+        """(energy, structure) of the different ones that are still this reaction, the lowest first."""
+        found = []
+        for e, x in relax_all(pes, starts, goal, fmax, steps):
+            if others(strict.bonded(x)) == others(strict.bonds["reactant"]) and not any(
+                    apart(rx.symbols, x, y) < SAME_PASS for _, y in found):
+                found.append((e, x))
+        return found
+
+    kept = []
+    for n, held in enumerate(PATTERNS):
+        goal, starts = {}, []
+        for pairs, kind in ((rx.breaking, 0), (rx.forming, 2)):
+            for i, j in pairs:
+                goal[i, j] = held[kind + ("H" in (rx.symbols[i - 1], rx.symbols[j - 1]))] * rx.bond_scale((i, j))
+        for k in range(5 * tries):              # a drawing takes no time; some have atoms on top of each other
+            x = draw(m, at, goal, 1000 * n + k + 1) if len(starts) < tries else None
+            if x is not None and not crowded(x, goal):
+                starts.append(x)
+        rough = relaxed(starts, goal, *ROUGH)
+        found = relaxed([x for _, x in rough[:3 * BEST]], goal, *CLOSE)[:BEST]
+        kept += [x for _, x in found]
+        note(f"  第 {n + 1} 種鍵長：隨機畫 {len(starts)} 個，放鬆後有 {len(rough)} 個不同的，留最低的 {len(found)} 個")
+    return kept
 
 
 def search(q, device, folder, note, samples=None):
@@ -167,7 +300,7 @@ def search(q, device, folder, note, samples=None):
     from tsfind.surfaces import make_surface
 
     warnings.filterwarnings("ignore", message="fire_minimize did not converge")
-    began, calls = time.time(), Model.calls
+    began, calls, runs = time.time(), Model.calls, Model.runs
     rx, strict = reaction_from_smiles(q["name"], q["smiles"]), Reaction(q)
     pes, store = Model("esen", rx.symbols, device), Checkpoint(folder / "checkpoint.npz")
     note("  兩端：tsfind endpoints 的做法")
@@ -185,19 +318,25 @@ def search(q, device, folder, note, samples=None):
     if drive.refine_converged:
         frames.append(drive.x_seed)
         source.append("drive")
-    note(f"  猜測：從反應式湊 {TRIES} 種擺法")
-    made = store.get("guesses")
+    note("  猜測：從反應式隨機畫")
+    made = store.get("drawn")
     if made is None:
-        made = np.array(guesses(rx, pes, note))
-        store.put("guesses", made)
+        made = np.array(guesses(rx, strict, pes, note))
+        store.put("drawn", made)
     frames += list(made)
     source += ["guess"] * len(made)
     note(f"  一共 {len(frames)} 個不同的猜測，用 tsfind search 的方法精修和篩選")
-    ranked = ensemble.run_ensemble(pes, rx, frames, ends["react"].x, x_prod=ends["prod"].x, checkpoint=store, log=note)
+    these = hashlib.sha1(np.round(frames, 6).tobytes()).hexdigest()[:8]         # other guesses, other file
+    ranked = ensemble.run_ensemble(pes, rx, frames, ends["react"].x, x_prod=ends["prod"].x, log=note,
+                                   checkpoint=Checkpoint(folder / f"refined_{these}.npz"))
     kept = ensemble.survivors(ranked)
-    out.update(tried=len(frames), converged=sum(c.converged for c in ranked), kept=len(kept), soft=0, passes=[])
+    out.update(tried=len(frames), converged=sum(c.converged for c in ranked), kept=len(kept), soft=0, high=0, passes=[])
     begun = []                                  # (where a relaxation began, the pass it led to)
-    for c in kept:
+    for n, c in enumerate(kept):                # the lowest first
+        if pes.energy(c.x) > min((p["e"] for p in out["passes"] if p["verdict"] == "yes"), default=np.inf) + TOO_HIGH / EV:
+            out["high"] = len(kept) - n
+            note(f"  剩下 {out['high']} 個比最好的高 {TOO_HIGH} eV 以上，不用再看")
+            break
         if c.unresolved and landing(strict, c.x)["how"] in ("same", "swapped"):
             note(f"  s{c.index}（{source[c.index]}）tsfind 說虛頻太弱看不清楚，而且一根鍵都沒動，不是這個反應的山口")
             out["soft"] += 1
@@ -219,7 +358,7 @@ def search(q, device, folder, note, samples=None):
             note("    " + "；".join(said(side) for side in p["sides"]))
         out["passes"].append(p)
     out["passes"].sort(key=lambda p: (p["verdict"] != "yes", p["e"]))
-    out.update(calls=Model.calls - calls, seconds=round(time.time() - began), finished=True)
+    out.update(calls=Model.calls - calls, runs=Model.runs - runs, seconds=round(time.time() - began), finished=True)
     return out
 
 

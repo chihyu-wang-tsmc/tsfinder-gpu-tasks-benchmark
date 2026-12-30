@@ -99,11 +99,11 @@ def read_log(path):
 
 # --- which atom of the file is which number of the SMILES -------------------------------------------
 
-def bonded(symbols, x):
+def bonded(symbols, x, factor=BONDED):
     """Every pair of atoms (numbers from 1) that is close enough for a bond."""
     p, r = np.reshape(np.asarray(x, float), (-1, 3)), np.array([RADIUS[s] for s in symbols])
     d = np.linalg.norm(p[:, None] - p[None], axis=-1)
-    close = np.triu(d < BONDED * (r[:, None] + r[None]), 1)
+    close = np.triu(d < factor * (r[:, None] + r[None]), 1)
     return {frozenset((int(i) + 1, int(j) + 1)) for i, j in zip(*np.nonzero(close))}
 
 

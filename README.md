@@ -53,7 +53,7 @@ uv run --no-sync --with fairchem-core==2.21.0 --with rdkit python ../tsfinder-gp
 
 ### 3. 用 AI 模型算
 
-一張顯示卡，大約 1 小時（推估，沒有在你們的顯示卡上量過）：
+一張顯示卡，大約 1.5 到 2 小時（照你上次跑 tsfinder-gpu-tasks-model 的速度推估，沒有真的量過）：
 
 ```bash
 uv run --no-sync --with fairchem-core==2.21.0 --with rdkit python ../tsfinder-gpu-tasks-benchmark/benchmark.py model
@@ -63,7 +63,7 @@ uv run --no-sync --with fairchem-core==2.21.0 --with rdkit python ../tsfinder-gp
 
 ### 4. 用 DFT 算
 
-一張顯示卡，大約 0.5 到 1 小時（推估，以 20 個原子的反應來算）：
+一張顯示卡，大約 1 到 2 小時（推估，以 20 個原子的反應來算）：
 
 ```bash
 uv run --extra gpu --extra embed python ../tsfinder-gpu-tasks-benchmark/benchmark.py dft
@@ -82,6 +82,12 @@ uv run --no-sync python ../tsfinder-gpu-tasks-benchmark/benchmark.py show
 請把整個畫面拍給我們，一張拍不下就拍兩張。這一步印出來的內容沒有電腦名稱、帳號或路徑，只拍終端機就好。
 
 中斷了就再執行同一行，算完的不會重算。
+
+**已經用舊版跑到一半的話**，先更新這個 repo，再執行同一行就好，`out/` 不用刪。檢查過的山口會留著，從頭找那一段會用新的做法重做猜測：
+
+```bash
+git -C ../tsfinder-gpu-tasks-benchmark pull
+```
 
 ## 畫面怎麼看
 
@@ -115,7 +121,8 @@ uv run --no-sync python ../tsfinder-gpu-tasks-benchmark/benchmark.py show
 ## 這一包怎麼做的
 
 - **滑下去：** 和 `tsfind` 一樣，沿虛頻往兩側各推 0.30 Å 再放鬆。判定比 `tsfind` 嚴：每一對原子有沒有鍵都要和反應式一樣才算到了。每個山口做兩次，一次從檔案的結構沿 Gaussian 的虛頻，一次從 eSEN 自己的山口，兩次說的一樣才下結論。
-- **從頭找：** 兩端、推進法、精修、篩選都直接用 `tsfind` 的程式。**唯一不同的是猜測的來源。** tsfinder 原本用 RitS 產生猜測，這裡為了不用另外安裝，改成把兩個分子用 24 種擺法湊在一起，再用 eSEN 放鬆。如果你有 RitS 的猜測，步驟 3 可以加 `--samples 檔案.xyz` 一起用。
+- **從頭找：** 兩端、推進法、精修、篩選都直接用 `tsfind` 的程式。**唯一不同的是猜測的來源。** tsfinder 原本用 RitS 產生猜測，這裡為了不用另外安裝，改成用 RDKit 從反應式隨機畫出整個山口，再用 eSEN 放鬆，留下最低的，最多 24 個。一共畫 60 到 240 個，能轉動的鍵越多就畫越多。分子很會轉動的話，還是可能漏掉最低的那一個。如果你有 RitS 的猜測，步驟 3 可以加 `--samples 檔案.xyz` 一起用。
+- **一次算 32 個結構：** 畫猜測和算曲率的時候，模型一次算 32 個結構比較快。顯示卡的記憶體放不下的話，會自動改成一次少算幾個。
 - **不會偷看答案：** 從頭找的程式只收得到反應式，找完才和已知的山口比。
 - **想換一個反應：** 步驟 3、4、5 都加上 `--trial 反應名稱`。
 
@@ -124,8 +131,8 @@ uv run --no-sync python ../tsfinder-gpu-tasks-benchmark/benchmark.py show
 **整包還沒有在顯示卡上跑過。** 我們只有 CPU，測過的是：
 
 - **讀檔：** 116 個公開的 Gaussian 輸出檔都讀得出來。另外照同樣的格式做了 8 個假反應，包括原子順序打亂、少一個檔案、算壞又重算、故意放錯過渡態，結果都和預期一樣。
-- **模型：** 用真的 eSEN 和 UMA 把步驟 2、3、5 從頭到尾跑過。從頭找試了 4 個自己編的小反應，7 到 19 個原子，都有找到兩側接對的過渡態。
-- **DFT：** 檔案的設定（ωB97X-D）試了 2 個小分子，和公開資料庫 NIST CCCBDB 的能量差不到 0.02 kcal/mol。步驟 4 用模型代替 DFT 從頭到尾跑過；真的 DFT 只在 CPU 上算過幾個小分子。
+- **模型：** 用真的 eSEN 和 UMA 把步驟 2、3、5 從頭到尾跑過。從頭找試了 4 個自己編的小反應，7 到 19 個原子，都找到已知的那一個過渡態。另外拿一個 26 個原子、答案已經知道的反應只試猜測的做法：能量最低的 2 個猜測放鬆到底，都是已知最低的那一個。
+- **DFT：** 檔案的設定（ωB97X-D）試了 2 個小分子，和公開資料庫 NIST CCCBDB 的能量差不到 0.02 kcal/mol。步驟 4 用真的 DFT 在 CPU 上跑完一個 7 個原子的反應，兩種設定都算得出來；找到的山口那一段是用模型代替 DFT 跑的。
 - **中斷：** 步驟 3 和 4 都在中途停掉再執行過，會接著算。
 
 顯示卡上第一次跑，如果停在奇怪的地方，請直接把畫面拍給我們，不用自己修。

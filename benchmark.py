@@ -272,12 +272,12 @@ def step_model(a):
             print(f"[{i}/{len(cases)}] {case['name']}  {MODELS[key]}  {RIGHT[q['verdict']]}：{ends(q['given'])}；{q['seconds']} 秒", flush=True)
     if trial and not a.no_search:
         results = Results(a.out, trial)
-        q = results["search"]
-        if not q.get("finished"):
+        q, samples = results["search"], a.samples and fingerprint(a.samples)
+        if not q.get("finished") or samples and q.get("samples") != samples:
             folder = results.paths["search"].parent
             print(f"從頭找 {trial['name']}，只看反應式。細節寫在 out/ 的 log.txt，要一段時間", flush=True)
-            q = attempt(f"從頭找 {trial['name']}", results.paths["search"], lambda: on_model.search(
-                trial["rx"], a.device, folder, logger(folder / "log.txt"), samples=a.samples))
+            q = attempt(f"從頭找 {trial['name']}", results.paths["search"], lambda: dict(on_model.search(
+                trial["rx"], a.device, folder, logger(folder / "log.txt"), samples=a.samples), samples=samples))
         if q.get("finished"):
             good = sum(p["verdict"] == "yes" for p in q["passes"])
             print(f"從頭找 {trial['name']}：{q['tried']} 個猜測，{good} 個不同的山口兩側接對；{q['seconds']} 秒")
@@ -383,8 +383,9 @@ def show_search(case, r, out):
         print(f"\n二、從頭找 {case['name']}：" + (f"中途出錯：{q['error']}" if q else "還沒算"))
         return None
     rx, known, drive = Reaction(case["rx"]), r["esen"].get("own"), q["drive"]
+    skipped = [f"{q[key]} 個{why}" for key, why in (("soft", "一根鍵都沒動"), ("high", "能量高太多")) if q.get(key)]
     print(f"\n二、從頭找 {case['name']}（{len(rx.symbols)} 個原子，eSEN）：{q['tried']} 個猜測，tsfinder 篩選後剩 {q['kept']} 個"
-          + (f"（{q['soft']} 個一根鍵都沒動，不算）" if q["soft"] else "")
+          + (f"（{'、'.join(skipped)}，不算）" if skipped else "")
           + f"，放鬆到底有 {len(q['passes'])} 個不同的結構，{sum(p['verdict'] == 'yes' for p in q['passes'])} 個兩側接對")
     print(f"推進法（tsfind drive）爬到 {drive['kcal']:.0f} kcal/mol，{'通過' if drive['ok'] else '沒通過'}它自己的檢查")
     form = (10, -8, -8, -6, 27, *(-max(len(label), 5) for label in rx.labels))
