@@ -83,11 +83,7 @@ uv run --no-sync python ../tsfinder-gpu-tasks-benchmark/benchmark.py show
 
 中斷了就再執行同一行，算完的不會重算。
 
-**已經用舊版跑到一半的話**，先更新這個 repo，再執行同一行就好，`out/` 不用刪。檢查過的山口會留著，從頭找那一段會用新的做法重做猜測：
-
-```bash
-git -C ../tsfinder-gpu-tasks-benchmark pull
-```
+**已經用舊版跑到一半的話**，把這個 repo 整包重新拿一份，放在新資料夾，執行新的那一份，並在每一行後面加上 `--out ../tsfinder-gpu-tasks-benchmark/out`，指到原本的結果。檢查過的山口會留著，從頭找那一段會用新的做法重做猜測。
 
 ## 畫面怎麼看
 
